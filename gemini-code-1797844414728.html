@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GoPro LIT HERO — BLE Controller & Capture</title>
+  <style>
+    :root {
+      --bg: #111315;
+      --panel: #191c20;
+      --border: #2a2f36;
+      --text: #eceff4;
+      --muted: #9aa3b2;
+      --accent: #c69c6d;
+      --danger: #d9534f;
+      --ok: #4ea86d;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    .app {
+      max-width: 960px;
+      margin: 0 auto;
+      display: grid;
+      gap: 16px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+    }
+    h1 { font-size: 1.1rem; margin: 0; }
+    .badge {
+      font-size: 0.8rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 800px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: grid;
+      gap: 12px;
+    }
+    video {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #090a0c;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      object-fit: cover;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    button, select {
+      background: #22272e;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 13px;
+      font-size: 0.9rem;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #111315; border-color: var(--accent); font-weight: 600; }
+    button.rec { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+    .log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      background: #0c0e11;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #c8d0dc;
+    }
+    .note { font-size: 0.82rem; color: var(--muted); line-height: 1.45; margin: 0; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div>
+        <h1>GoPro LIT HERO — BLE Shutter &amp; PC Capture</h1>
+        <p class="note">BLE pilote l'enregistrement ; le flux vidéo affiché vient d'une source locale (carte capture / webcam).</p>
+      </div>
+      <span id="bleStatus" class="badge">BLE : déconnecté</span>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <video id="preview" autoplay muted playsinline></video>
+        <div class="row">
+          <select id="cameraSelect"><option value="">Source vidéo locale...</option></select>
+          <button id="btnCam">Activer flux</button>
+          <button id="btnLocalRec" disabled>Enregistrer PC (.webm)</button>
+          <a id="downloadLink" style="display:none">Télécharger</a>
+        </div>
+      </section>
+
+      <section class="card">
+        <strong>Pilotage Bluetooth (Open GoPro GATT)</strong>
+        <div class="row">
+          <button id="btnConnect" class="primary">Connecter BLE</button>
+          <button id="btnDisconnect" disabled>Déconnecter</button>
+        </div>
+        <div class="row">
+          <button id="btnStart" class="rec" disabled>Démarrer REC</button>
+          <button id="btnStop" disabled>Arrêter REC</button>
+        </div>
+        <label class="row" style="align-items:center; font-size:0.85rem; color:var(--muted);">
+          <input type="checkbox" id="simMode" /> Mode test (simuler BLE sans caméra)
+        </label>
+        <div id="log" class="log"></div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    // UUIDs Open GoPro Control Service (BLE)
+    const GOPRO_CONTROL_SERVICE = "0000fea6-0000-1000-8000-00805f9b34fb";
+    const CMD_REQ_UUID = "b5f90072-aa8d-11e3-9046-0002a5d5c51b";
+
+    let device = null;
+    let cmdChar = null;
+    let keepAliveTimer = null;
+    let mediaStream = null;
+    let recorder = null;
+    let chunks = [];
+
+    const $ = (id) => document.getElementById(id);
+    const log = (msg) => {
+      const t = new Date().toLocaleTimeString();
+      $("log").textContent += `[${t}] ${msg}\n`;
+      $("log").scrollTop = $("log").scrollHeight;
+    };
+
+    const setBleState = (connected, label) => {
+      $("bleStatus").textContent = `BLE : ${label}`;
+      $("bleStatus").classList.toggle("ok", connected);
+      $("btnDisconnect").disabled = !connected && !$("simMode").checked;
+      $("btnStart").disabled = !connected && !$("simMode").checked;
+      $("btnStop").disabled = !connected && !$("simMode").checked;
+    };
+
+    async function sendGoProCmd(bytes, label) {
+      if ($("simMode").checked) {
+        log(`[SIM] ${label} -> [${bytes.join(", ")}]`);
+        return;
+      }
+      if (!cmdChar) throw new Error("Caractéristique BLE non prête");
+      await cmdChar.writeValueWithoutResponse
+        ? cmdChar.writeValueWithoutResponse(new Uint8Array(bytes))
+        : cmdChar.writeValue(new Uint8Array(bytes));
+      log(`Envoyé ${label}`);
+    }
+
+    $("btnConnect").addEventListener("click", async () => {
+      if ($("simMode").checked) {
+        setBleState(true, "simulé");
+        log("Mode simulation activé.");
+        return;
+      }
+      if (!navigator.bluetooth) {
+        log("Erreur : Web Bluetooth non supporté ici (utilise Chrome/Edge/Brave en HTTPS ou localhost).");
+        return;
+      }
+      try {
+        log("Recherche d'une GoPro en BLE...");
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: "GoPro" }],
+          optionalServices: [GOPRO_CONTROL_SERVICE]
+        });
+        device.addEventListener("gattserverdisconnected", () => {
+          clearInterval(keepAliveTimer);
+          setBleState(false, "déconnecté");
+          log("GoPro déconnectée.");
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(GOPRO_CONTROL_SERVICE);
+        cmdChar = await service.getCharacteristic(CMD_REQ_UUID);
+
+        setBleState(true, device.name || "connecté");
+        log(`Connecté à ${device.name || "GoPro"}`);
+
+        // Keep-alive périodique (setting 0x5b / heartbeat Open GoPro)
+        keepAliveTimer = setInterval(() => {
+          sendGoProCmd([0x03, 0x5b, 0x01, 0x42], "keep-alive").catch(() => {});
+        }, 20000);
+      } catch (err) {
+        log(`Erreur BLE : ${err.message}`);
+      }
+    });
+
+    $("btnDisconnect").addEventListener("click", () => {
+      clearInterval(keepAliveTimer);
+      if (device?.gatt?.connected) device.gatt.disconnect();
+      setBleState(false, "déconnecté");
+    });
+
+    // Shutter on (0x01) / off (0x00) via TLV Open GoPro
+    $("btnStart").addEventListener("click", () => sendGoProCmd([0x03, 0x01, 0x01, 0x01], "Shutter ON"));
+    $("btnStop").addEventListener("click", () => sendGoProCmd([0x03, 0x01, 0x01, 0x00], "Shutter OFF"));
+
+    async function refreshCameras() {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cams = devices.filter((d) => d.kind === "videoinput");
+      $("cameraSelect").innerHTML = '<option value="">Source vidéo locale...</option>' +
+        cams.map((c, i) => `<option value="${c.deviceId}">${c.label || `Caméra ${i + 1}`}</option>`).join("");
+    }
+
+    $("btnCam").addEventListener("click", async () => {
+      try {
+        if (mediaStream) mediaStream.getTracks().forEach((t) => t.stop());
+        const deviceId = $("cameraSelect").value;
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: deviceId ? { deviceId: { exact: deviceId } } : true,
+          audio: true
+        });
+        $("preview").srcObject = mediaStream;
+        await refreshCameras();
+        $("btnLocalRec").disabled = false;
+        log("Flux vidéo local activé.");
+      } catch (err) {
+        log(`Erreur caméra : ${err.message}`);
+      }
+    });
+
+    $("btnLocalRec").addEventListener("click", () => {
+      if (!recorder || recorder.state === "inactive") {
+        chunks = [];
+        recorder = new MediaRecorder(mediaStream);
+        recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+        recorder.onstop = () => {
+          const blob = new Blob(chunks, { type: "video/webm" });
+          const url = URL.createObjectURL(blob);
+          const a = $("downloadLink");
+          a.href = url;
+          a.download = `gopro-capture-${Date.now()}.webm`;
+          a.textContent = "Télécharger .webm";
+          a.style.display = "inline-block";
+          log("Capture PC prête au téléchargement.");
+        };
+        recorder.start();
+        $("btnLocalRec").textContent = "Stop capture PC";
+        log("Enregistrement local PC démarré.");
+      } else {
+        recorder.stop();
+        $("btnLocalRec").textContent = "Enregistrer PC (.webm)";
+      }
+    });
+
+    refreshCameras();
+  </script>
+</body>
+</html>
